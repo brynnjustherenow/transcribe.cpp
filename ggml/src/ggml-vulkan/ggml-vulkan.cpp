@@ -5456,6 +5456,34 @@ vk_device ggml_vk_get_device(size_t idx) {
         device_create_info.setPNext(&device_features2);
         device->device = device->physical_device.createDevice(device_create_info);
 
+        // BDA 可用性必须以 device 级 vkGetDeviceProcAddr 为准:Kirin/Maleoon
+        // 实测 vk12_features.bufferDeviceAddress 报 true 且特性链已随
+        // CreateDevice 启用,但设备分发表里并没有该入口——stage-2 经
+        // vkGetInstanceProcAddr(instance,…) 填进 dispatcher 的是"盲
+        // trampoline"(非空,调用即 SIGSEGV pc=0),vkGetDeviceProcAddr 则
+        // 如实返回 NULL(桌面驱动两者都给真入口,不暴露此问题)。这里换上
+        // device 级入口;拿不到就关掉 BDA 特性(走非 BDA 路径,GPU 照用),
+        // 绝不把不可调用的指针带进权重分配。
+        if (device->buffer_device_address) {
+            auto bda_fn = (PFN_vkGetBufferDeviceAddress)
+                vkGetDeviceProcAddr(device->device, "vkGetBufferDeviceAddress");
+            if (bda_fn != nullptr) {
+                ggml_vk_default_dispatcher().vkGetBufferDeviceAddress = bda_fn;
+            } else {
+                GGML_LOG_WARN("ggml_vulkan: vkGetBufferDeviceAddress unavailable on this device; disabling buffer_device_address\n");
+                device->buffer_device_address = false;
+            }
+        }
+
+        // 设备能力一行情报:真机性能排查用(fp16/矩阵核/子群是 ggml-vulkan
+        // 选 matmul 路径的三要素,手机 GPU 常缺 coopmat → FMA 循环,量级差异)
+        GGML_LOG_INFO("ggml_vulkan: device0 caps: fp16=%d coopmat=%d subgroup=%u api=%u.%u.%u driver=%s\n",
+                      (int)device->fp16, (int)device->coopmat_support, device->subgroup_min_size,
+                      VK_API_VERSION_MAJOR(device->properties.apiVersion),
+                      VK_API_VERSION_MINOR(device->properties.apiVersion),
+                      VK_API_VERSION_PATCH(device->properties.apiVersion),
+                      device->name.c_str());
+
         if (device->device_fault) {
             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
                 vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");
